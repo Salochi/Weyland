@@ -59,6 +59,8 @@ class WaterfallConfig:
     manual_pay: tuple[str, ...] = ()        # card selectors with no autopay (flag their due dates)
     rewards_cards: tuple[dict, ...] = ()    # {card, base, bonus: ({label, rate, plaid, merchants}), balance, balance_as_of}
     redemption_patterns: tuple[str, ...] = ()  # names of cashback deposits / statement credits
+    projection_rate: float = 0.07           # annual return assumed until there's enough history
+    projection_min_months: int = 6          # history needed before the measured return is used
 
     @property
     def open_earmarks(self) -> list[dict]:
@@ -163,7 +165,19 @@ def parse_config(data: dict) -> WaterfallConfig:
     if not isinstance(manual, list) or not all(isinstance(x, str) and ":" in x for x in manual):
         raise WaterfallConfigError("cards.manual_pay must be a list of 'Institution:mask-or-name'")
     rewards_cards, redemption_patterns = _parse_rewards(data.get("rewards", {}))
+    proj = data.get("projections", {})
+    try:
+        proj_rate = float(proj.get("rate", 0.07))
+        proj_min = int(proj.get("min_months", 6))
+    except (TypeError, ValueError, AttributeError) as err:
+        raise WaterfallConfigError("projections.rate and min_months must be numbers") from err
+    if not -0.5 < proj_rate < 0.5:
+        raise WaterfallConfigError("projections.rate is a fraction (0.07 = 7%)")
+    if proj_min < 1:
+        raise WaterfallConfigError("projections.min_months must be at least 1")
     return WaterfallConfig(
+        projection_rate=proj_rate,
+        projection_min_months=proj_min,
         rewards_cards=rewards_cards,
         redemption_patterns=redemption_patterns,
         accounts=accounts,

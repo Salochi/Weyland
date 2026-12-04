@@ -143,6 +143,7 @@ svg text { font-family: var(--sans); }
       <button class="tab on" data-v="overview">Overview</button>
       <button class="tab" data-v="spending">Spending</button>
       <button class="tab" data-v="rewards">Rewards</button>
+      <button class="tab" data-v="projections">Projections</button>
       <button class="tab" data-v="close">Close &amp; waterfall<span class="badge" id="b-close"></span></button>
       <button class="tab" data-v="admin">Admin<span class="badge" id="b-admin"></span></button>
     </div>
@@ -185,6 +186,23 @@ svg text { font-family: var(--sans); }
   <!-- REWARDS -->
   <div class="view" id="rewards">
     <div class="grid" id="rw"><div class="c s12 empty">Loading…</div></div>
+  </div>
+
+  <!-- PROJECTIONS -->
+  <div class="view" id="projections">
+    <div class="grid">
+      <div class="c s12">
+        <div class="filters">
+          <span class="lbl">Project</span>
+          <input class="inp num" id="pj-n" type="number" min="1" max="600" step="1" value="10" inputmode="numeric" style="width:84px">
+          <select class="inp" id="pj-unit"><option value="12" selected>years</option><option value="1">months</option></select>
+          <span class="lbl">ahead</span>
+          <div class="seg" id="pj-presets"></div>
+          <span class="lbl" id="pj-err"></span>
+        </div>
+      </div>
+    </div>
+    <div class="grid" id="pj" style="margin-top:14px"><div class="c s12 empty">Loading…</div></div>
   </div>
 
   <!-- CLOSE -->
@@ -268,6 +286,7 @@ function show(v) {
   if (location.hash !== "#" + v) history.replaceState(null, "", "#" + v);
   if (v === "spending" && !SP.loaded) loadSpending();
   if (v === "rewards" && !RW.loaded) loadRewards();
+  if (v === "projections" && !PJ.loaded) loadProjections();
 }
 all(".tab").forEach(t => t.onclick = () => show(t.dataset.v));
 
@@ -582,6 +601,132 @@ function renderRewards(d) {
   $("rw").innerHTML = h;
 }
 
+// ---- projections ----------------------------------------------------------------
+const PJ = {loaded: false, months: 120, seq: 0, timer: null, data: null};
+const PJ_COLORS = {roth: "#f0a868", brokerage: "#8fb3d9", retirement: "#7fcf9a"};
+const PJ_NAMES = {roth: "Roth IRA", brokerage: "Brokerage", retirement: "401(k)"};
+const pct1 = (r) => (r >= 0 ? "+" : "−") + Math.abs(r * 100).toFixed(1) + "%";
+const horizonTxt = (m) => m % 12 === 0 ? `${m / 12} year${m === 12 ? "" : "s"}` : m < 12 ? `${m} month${m === 1 ? "" : "s"}`
+  : `${Math.floor(m / 12)}y ${m % 12}m`;
+function pjMonths() {
+  const n = Math.floor(+$("pj-n").value), u = +$("pj-unit").value;
+  return Number.isFinite(n) && n >= 1 ? n * u : null;
+}
+function pjInit() {
+  $("pj-presets").innerHTML = [1, 5, 10, 20, 30].map(y => `<button data-y="${y}">${y}y</button>`).join("");
+  all("#pj-presets button").forEach(b => b.onclick = () => { $("pj-n").value = b.dataset.y; $("pj-unit").value = "12"; pjChanged(0); });
+  $("pj-n").oninput = () => pjChanged(350);
+  $("pj-unit").onchange = () => pjChanged(0);
+}
+function pjValid() {
+  const m = pjMonths();
+  all("#pj-presets button").forEach(b => b.classList.toggle("on", m === +b.dataset.y * 12));
+  if (m == null || m > 600) { $("pj-err").innerHTML = `<span class="warn">pick 1 month to 50 years</span>`; return null; }
+  $("pj-err").textContent = "";
+  return m;
+}
+function pjChanged(delay) {
+  const m = pjValid(); if (m == null) return;
+  clearTimeout(PJ.timer); PJ.timer = setTimeout(() => { PJ.months = m; loadProjections(); }, delay);
+}
+async function loadProjections() {
+  if (!PJ.loaded) { pjInit(); PJ.loaded = true; PJ.months = pjValid() || PJ.months; }
+  const seq = ++PJ.seq;
+  let d;
+  try { d = await api(`/api/projections?months=${PJ.months}`); }
+  catch (e) { $("pj").innerHTML = `<div class="c s12 bad">Projections unavailable: ${esc(e.message)}</div>`; return; }
+  if (seq !== PJ.seq) return;  // a newer horizon is already on its way
+  PJ.data = d; renderProjections(d);
+}
+function pjRateLine(a, d) {
+  const m = a.rate.measured;
+  if (a.rate.source === "measured")
+    return `measured over ${m.months} months (${dlabel(m.start)} → ${dlabel(m.end)}), deposits excluded`;
+  const why = m ? `only ${m.months < 1 ? Math.round(m.days) + " days" : m.months + " months"} of history (measured ${pct1(m.annual)}/yr, too noisy)`
+    : "no balance history yet";
+  return `assumed: ${why}; switches to measured at ${d.min_months} months`;
+}
+function renderProjections(d) {
+  if (!d.accounts.length) {
+    $("pj").innerHTML = `<div class="c s12 empty">No Roth, brokerage or 401(k) account is mapped in waterfall.toml.</div>`; return;
+  }
+  const t = d.total, when = horizonTxt(d.months);
+  let h = `<div class="c s4"><div class="h">In ${esc(when)} <span class="sub">all three, if today's pace holds</span></div>
+    <div class="big num">${usd0(t.final)}</div><div class="lbl">from ${usd0(t.balance)} today</div>
+    <div class="row" style="margin-top:10px"><span class="muted">Today</span><span class="v">${usd0(t.balance)}</span></div>
+    <div class="row"><span class="muted">+ Contributions</span><span class="v">${usd0(t.contributed)}</span></div>
+    <div class="row"><span class="muted">+ Growth</span><span class="v ${t.growth >= 0 ? "good" : "bad"}">${usd0(t.growth)}</span></div>
+    <div class="wfbar" style="margin-top:14px">${[["#5d5f66", t.balance], ["#b07d52", t.contributed], ["#7fcf9a", Math.max(t.growth, 0)]]
+      .map(([c, v]) => `<i style="width:${Math.max(v, 0) / Math.max(t.balance + t.contributed + Math.max(t.growth, 0), 1) * 100}%;background:${c}"></i>`).join("")}</div>
+    <div class="legend muted"><span><span class="dot" style="background:#5d5f66"></span>today</span>
+      <span><span class="dot" style="background:#b07d52"></span>contributions</span><span><span class="dot" style="background:#7fcf9a"></span>growth</span></div></div>
+    <div class="c s8"><div class="h">Projected balance <span class="sub">stacked by account · hover for values</span></div>
+    <svg id="pj-chart" width="100%" height="230" viewBox="0 0 800 230" preserveAspectRatio="none" style="display:block"></svg>
+    <div class="legend muted">${d.accounts.map(a => `<span><span class="dot" style="background:${PJ_COLORS[a.role]}"></span>${esc(PJ_NAMES[a.role] || a.label)}</span>`).join("")}</div></div>`;
+  for (const a of d.accounts) {
+    const est = a.estimated ? ` <span class="pill warn" data-tip="401(k) login is broken: balance includes estimated paycheck contributions">est.</span>` : "";
+    const src = a.rate.source === "measured" ? `<span class="pill good">measured</span>` : `<span class="pill">assumed</span>`;
+    h += `<div class="c s4" style="border-top:2px solid ${PJ_COLORS[a.role]}"><div class="h">${esc(PJ_NAMES[a.role] || a.role)} <span class="sub">${esc(a.label)}</span></div>
+      <div class="mid num">${usd0(a.final)}</div><div class="lbl">in ${esc(when)} · today ${usd0(a.balance)}${est}</div>
+      <div class="row" style="margin-top:10px"><span class="muted">Return ${src}</span><span class="v ${a.rate.annual >= 0 ? "good" : "bad"}">${pct1(a.rate.annual)}/yr</span></div>
+      <div class="row"><span class="muted">Contributions</span><span class="v">${usd(a.contribution.monthly)}/mo</span></div>
+      <div class="row"><span class="muted">Contributed by then</span><span class="v">${usd0(a.contributed)}</span></div>
+      <div class="row"><span class="muted">Growth by then</span><span class="v ${a.growth >= 0 ? "good" : "bad"}">${usd0(a.growth)}</span></div>
+      <div class="lbl" style="margin-top:8px">${pjRateLine(a, d)}.
+        Pace: ${usd0(a.contribution.paid_in)} paid in over the last ${Math.round(a.contribution.window_days)} days${a.estimated ? " (incl. estimated paychecks)" : ""}.</div></div>`;
+  }
+  h += `<div class="c s12"><div class="h">Fine print</div><div class="lbl">
+    A constant-rate toy, not a forecast: each account compounds monthly at one fixed annual return and keeps receiving money at its
+    recent pace (the last 12 months, or first-to-last deposit for an account with less history than that). Markets don't move in straight lines, contribution limits change, and the Roth installment plan isn't modelled
+    here. The measured return strips out deposits (Modified Dietz) and needs ${d.min_months}+ months of daily balances before it's used;
+    until then the assumed ${pct1(d.assumed_rate)}/yr from <span class="num">[projections] rate</span> in waterfall.toml stands in.
+    Nothing here feeds the close or the waterfall.</div></div>`;
+  $("pj").innerHTML = h;
+  drawProjection(d);
+}
+function drawProjection(d) {
+  const s = $("pj-chart"); if (!s) return;
+  const W = 800, H = 206, L = 0, n = d.months, peak = Math.max(1, ...d.total.series);
+  // round gridlines: 1/2/2.5/5 × 10^k, about four of them
+  const raw = peak / 4, mag = 10 ** Math.floor(Math.log10(raw));
+  const unit = [1, 2, 2.5, 5, 10].map(f => f * mag).find(u => u >= raw);
+  const top = Math.max(peak * 1.04, unit * Math.ceil(peak / unit));
+  const x = (i) => L + i / n * (W - L), y = (v) => H - v / top * H;
+  const short = (v) => v >= 1e6 ? "$" + +(v / 1e6).toFixed(2) + "M" : v >= 1e3 ? "$" + +(v / 1e3).toFixed(1) + "k" : "$" + v;
+  let g = "", ylab = "";
+  for (let v = unit; v <= top + 1e-6; v += unit) {
+    g += `<line x1="0" x2="${W}" y1="${y(v)}" y2="${y(v)}" stroke="#2a2b30" vector-effect="non-scaling-stroke"/>`;
+    ylab += `<text x="4" y="${y(v) - 4}" fill="#686a70" font-size="11">${short(v)}</text>`;
+  }
+  const base = new Array(n + 1).fill(0);
+  for (const a of d.accounts) {
+    const lo = base.slice(), hi = base.map((b, i) => b + a.series[i]);
+    const up = hi.map((v, i) => `${x(i).toFixed(1)} ${y(v).toFixed(1)}`), dn = lo.map((v, i) => `${x(i).toFixed(1)} ${y(v).toFixed(1)}`).reverse();
+    g += `<path d="M${up.join(" L")} L${dn.join(" L")} Z" fill="${PJ_COLORS[a.role]}" opacity=".22"/>`;
+    g += `<path d="M${up.join(" L")}" fill="none" stroke="${PJ_COLORS[a.role]}" stroke-width="1.6" vector-effect="non-scaling-stroke"/>`;
+    hi.forEach((v, i) => base[i] = v);
+  }
+  // hover columns: one per step, thinned so long horizons stay light
+  const step = Math.max(1, Math.round(n / 60)), today = new Date(d.today + "T00:00:00");
+  for (let i = 0; i <= n; i += step) {
+    const dt = new Date(today.getFullYear(), today.getMonth() + i, 1);
+    const tipTxt = `<b>${MON[dt.getMonth()]} ${dt.getFullYear()}</b> · ${esc(i ? "+" + horizonTxt(i) : "today")}<br>` +
+      d.accounts.map(a => `${esc(PJ_NAMES[a.role])} ${usd0(a.series[i])}`).join("<br>") + `<br><b>Total ${usd0(d.total.series[i])}</b>`;
+    const w = (W - L) / n * step;
+    g += `<rect x="${Math.max(0, x(i) - w / 2)}" y="0" width="${w}" height="${H}" fill="transparent" data-tip="${esc(tipTxt)}"/>`;
+  }
+  // x labels: ~6 ticks; whole years past two years, else months with the year when it changes
+  const ticks = 6, every = Math.max(1, Math.ceil(n / ticks / (n >= 24 ? 12 : 1)) * (n >= 24 ? 12 : 1));
+  let lastYear = null;
+  for (let i = 0; i <= n; i += every) {
+    const dt = new Date(today.getFullYear(), today.getMonth() + i, 1), yr = dt.getFullYear();
+    const lbl = n >= 24 ? String(yr) : MON[dt.getMonth()] + (yr !== lastYear ? " ’" + String(yr).slice(2) : "");
+    lastYear = yr;
+    g += `<text x="${Math.min(Math.max(x(i), 18), W - 18)}" y="224" fill="#989aa0" font-size="11" text-anchor="middle">${lbl}</text>`;
+  }
+  s.innerHTML = g + ylab;
+}
+
 // ---- close & waterfall -----------------------------------------------------------
 let MONTHS = null, ROTH = null;
 async function loadClose() {
@@ -769,10 +914,11 @@ async function loadReview() {
 function refreshAll() {
   loadOverview(); loadClose(); loadState(); loadReview();
   if (SP.loaded) loadSpending();
+  if (PJ.loaded) loadProjections();
 }
 refreshAll();
 const start = location.hash.slice(1);
-if (["overview", "spending", "rewards", "close", "admin"].includes(start)) show(start);
+if (["overview", "spending", "rewards", "projections", "close", "admin"].includes(start)) show(start);
 </script>
 </body>
 </html>

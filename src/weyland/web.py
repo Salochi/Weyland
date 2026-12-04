@@ -420,6 +420,17 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
         except WaterfallConfigError as e:
             raise HTTPException(400, str(e)) from e
 
+    @app.get("/api/projections")
+    def projections(months: int = 120, _: str = Depends(user)) -> dict:
+        from .classify import WaterfallConfigError
+        from .projections import MAX_MONTHS, projections as build
+        if not 1 <= months <= MAX_MONTHS:
+            raise HTTPException(400, f"months must be 1..{MAX_MONTHS}")
+        try:
+            return build(db.conn, _cfg(), months)
+        except WaterfallConfigError as e:
+            raise HTTPException(503, f"waterfall config: {e}") from e
+
     @app.get("/api/report.md", response_class=PlainTextResponse)
     def report_md(_: str = Depends(user)) -> str:
         return report.to_markdown(report.build(db), settings.plaid_env)

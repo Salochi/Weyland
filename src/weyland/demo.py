@@ -380,6 +380,19 @@ def _write(db: DB, box: TokenBox, g: _Gen, today: date, start: date) -> None:
                       "VALUES (?,?,?,?,?,?,?,?,?, 'buy', 'buy', ?)",
                       (f"demo-inv-{aid}-{d.isoformat()}", aid, ITEM_OF[aid], sid, d.isoformat(),
                        f"BUY {sid[4:].upper()}", amt, round(amt / prices[sid], 4), prices[sid], now_iso()))
+    # the money arriving every 6th (Plaid signs a cash deposit negative); the snapshot
+    # walk above counts every 6th after the first day, so every one is recorded here
+    for d in (x for x in days if x.day == 6 and x > start):
+        for aid, amt in (("brk", BROKERAGE_MONTHLY), ("roth", ROTH_MONTHLY)):
+            c.execute("INSERT INTO investment_transactions(investment_transaction_id, account_id, item_id, "
+                      "security_id, date, name, amount, quantity, price, type, subtype, updated_at) "
+                      "VALUES (?,?,?, NULL, ?, 'ELECTRONIC FUNDS TRANSFER RCVD', ?, NULL, NULL, 'cash', 'deposit', ?)",
+                      (f"demo-dep-{aid}-{d.isoformat()}", aid, ITEM_OF[aid], d.isoformat(), -amt, now_iso()))
+    for d in (x for x in days if x.weekday() == 4 and x > start):
+        c.execute("INSERT INTO investment_transactions(investment_transaction_id, account_id, item_id, "
+                  "security_id, date, name, amount, quantity, price, type, subtype, updated_at) "
+                  "VALUES (?, 'k401', ?, NULL, ?, 'Contribution', 145.0, NULL, NULL, 'buy', 'contribution', ?)",
+                  (f"demo-k401-{d.isoformat()}", ITEM_OF["k401"], d.isoformat(), now_iso()))
 
     # Card statements: last month's bill, due on the 22nd (Harbor, autopay) or 26th (Summit, manual).
     prev = _ym(_add_months(date(today.year, today.month, 1), -1))
