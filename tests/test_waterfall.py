@@ -228,3 +228,127 @@ def test_waterfall_api(tmp_path, monkeypatch):
     assert c.post("/api/months/2026-08/skip-roth", json={"skip": True}, headers=hw).status_code == 409
     ms = {m["month"]: m for m in c.get("/api/months", headers=h).json()["months"]}
     assert ms["2026-08"]["recommendation"]["confirmed_bonus"] == 6000
+
+
+# --- rent window -------------------------------------------------------------
+
+RW = {**WF, "categories": {"rent": ["^ACME PROPERTY"]}}
+
+
+def rw_cfg(**spending):
+    return parse_config({**RW, "spending": spending})
+
+
+def _rent_months(tmp_path):
+    db = _db(tmp_path)
+    seed(db)
+    _tx(db, "rm_sep", "chk", "2026-09-28", -900, "PAT ROOMMATE ZELLE", "TRANSFER_IN", "")
+    _tx(db, "rent_late", "hysa", "2026-10-02", 1800, "ACME PROPERTY RENT", "RENT_AND_UTILITIES", "")
+    _tx(db, "rm_oct", "chk", "2026-10-27", -900, "PAT ROOMMATE ZELLE", "TRANSFER_IN", "")
+    _tx(db, "rent_oct", "hysa", "2026-10-30", 1800, "ACME PROPERTY RENT", "RENT_AND_UTILITIES", "")
+    return db
+
+
+def test_rent_window_config():
+    c = rw_cfg()
+    assert c.rent_window_from is None and c.rent_late_day == 3
+    c = rw_cfg(rent_window_from="2026-09", rent_late_day=2)
+    assert (c.rent_window_from, c.rent_late_day) == ("2026-09", 2)
+    for bad in ({"rent_window_from": "Sep"}, {"rent_late_day": 0}, {"rent_late_day": 11},
+                {"rent_late_day": "3"}, {"rent_late_day": True}):
+        with pytest.raises(WaterfallConfigError, match="rent_"):
+            rw_cfg(**bad)
+
+
+def test_late_rent_counts_toward_the_month_before(tmp_path):
+    db = _rent_months(tmp_path)
+    today = date(2026, 11, 10)
+    off = {m["month"]: m for m in months(db.conn, rw_cfg(), today)}
+    on = {m["month"]: m for m in months(db.conn, rw_cfg(rent_window_from="2026-09"), today)}
+    # calendar months: September has no rent, October has two
+    assert off["2026-09"]["figures"]["fixed"] == -900 and off["2026-10"]["figures"]["fixed"] == 2700
+    # window: one rent and one roommate share each
+    assert on["2026-09"]["figures"]["fixed"] == 900 and on["2026-10"]["figures"]["fixed"] == 900
+    assert on["2026-09"]["figures"]["categories"]["rent"] == 1800
+    assert on["2026-09"]["rent_window"]["counted_late"] == [{"date": "2026-10-02", "cls": "spending"}]
+    assert on["2026-10"]["rent_window"]["moved_out"] == [{"date": "2026-10-02", "cls": "spending", "to": "2026-09"}]
+    # the late rent is still in September's month-end HYSA, so it is held back from investable
+    s_off, s_on = off["2026-09"]["recommendation"], on["2026-09"]["recommendation"]
+    assert s_off["rent_pending"] == 0 and s_on["rent_pending"] == 1800
+    assert s_on["hysa"] == s_off["hysa"]
+    assert s_on["investable"] == max(0.0, round(s_off["investable"] - 1800, 2))
+    # October's rent left on Oct 30: nothing pending
+    assert on["2026-10"]["recommendation"]["rent_pending"] == 0
+    # untouched rows stay on their calendar month
+    assert on["2026-09"]["figures"]["paychecks"] == off["2026-09"]["figures"]["paychecks"]
+
+
+def test_rent_window_leaves_months_before_it_alone(tmp_path):
+    # Window starts in October: the Oct 2 rent belongs to (closed) September,
+    # which keeps calendar figures, so that rent is counted in neither month.
+    db = _rent_months(tmp_path)
+    today = date(2026, 11, 10)
+    close_month(db.conn, rw_cfg(), "2026-09", today)
+    on = {m["month"]: m for m in months(db.conn, rw_cfg(rent_window_from="2026-10"), today)}
+    assert on["2026-09"]["drift"] == {}
+    assert on["2026-10"]["figures"]["fixed"] == 900
+    assert on["2026-10"]["rent_window"]["moved_out"] == [{"date": "2026-10-02", "cls": "spending", "to": None}]
+    assert on["2026-09"]["rent_window"]["counted_late"] == []
+
+
+def test_rent_window_waits_for_late_rent_before_closing(tmp_path):
+    db = _rent_months(tmp_path)
+    c = rw_cfg(rent_window_from="2026-09", rent_late_day=5)
+    sep = next(m for m in months(db.conn, c, date(2026, 10, 5)) if m["month"] == "2026-09")
+    assert "waiting 5-day grace for late postings" in sep["blockers"]
+    sep = next(m for m in months(db.conn, c, date(2026, 10, 6)) if m["month"] == "2026-09")
+    assert not any("grace" in b for b in sep["blockers"])
+
+
+def test_rent_window_ignores_other_fixed_costs(tmp_path):
+    db = _rent_months(tmp_path)
+    _tx(db, "ins", "hysa", "2026-10-01", 120, "STATE INSURANCE", "GENERAL_SERVICES", "GENERAL_SERVICES_INSURANCE")
+    c = parse_config({**RW, "categories": {"rent": ["^ACME PROPERTY"], "insurance": ["^STATE INSURANCE"]},
+                      "spending": {"rent_window_from": "2026-09"}})
+    ms = {m["month"]: m for m in months(db.conn, c, date(2026, 11, 10))}
+    assert ms["2026-10"]["figures"]["categories"].get("insurance") == 120
+    assert "insurance" not in ms["2026-09"]["figures"]["categories"]
+
+
+def test_rent_window_moves_a_late_roommate_share_too(tmp_path):
+    db = _rent_months(tmp_path)
+    _tx(db, "rm_nov", "chk", "2026-11-02", -900, "PAT ROOMMATE ZELLE", "TRANSFER_IN", "")
+    db.conn.execute("DELETE FROM transactions WHERE transaction_id = 'rm_oct'")
+    ms = {m["month"]: m for m in months(db.conn, rw_cfg(rent_window_from="2026-09"), date(2026, 12, 10))}
+    assert ms["2026-10"]["figures"]["fixed"] == 900
+    assert ms["2026-10"]["rent_window"]["counted_late"] == [{"date": "2026-11-02", "cls": "reimbursement"}]
+    assert ms["2026-11"]["figures"]["reimbursements"] == 0
+    # the roommate's money isn't rent going out: nothing held back for it
+    assert ms["2026-10"]["recommendation"]["rent_pending"] == 0
+
+
+def test_late_rent_from_checking_is_not_held_back_from_the_hysa(tmp_path):
+    db = _rent_months(tmp_path)
+    db.conn.execute("UPDATE transactions SET account_id = 'chk' WHERE transaction_id = 'rent_late'")
+    sep = next(m for m in months(db.conn, rw_cfg(rent_window_from="2026-09"), date(2026, 11, 10))
+               if m["month"] == "2026-09")
+    assert sep["figures"]["categories"]["rent"] == 1800          # still counted in September
+    assert sep["recommendation"]["rent_pending"] == 0           # but it never touched the HYSA
+
+
+def test_rent_paid_on_the_last_day_is_not_pending(tmp_path):
+    # seed: August rent leaves the HYSA on Aug 31, inside August's balance
+    db = _rent_months(tmp_path)
+    aug = next(m for m in months(db.conn, rw_cfg(rent_window_from="2026-08"), date(2026, 11, 10))
+               if m["month"] == "2026-08")
+    assert aug["recommendation"]["rent_pending"] == 0
+
+
+def test_late_roommate_share_into_the_hysa_is_not_held(tmp_path):
+    # his money arriving after month end isn't in the month-end balance either; only rent going out is held
+    db = _rent_months(tmp_path)
+    _tx(db, "rm_late", "hysa", "2026-10-01", -900, "PAT ROOMMATE ZELLE", "TRANSFER_IN", "")
+    db.conn.execute("DELETE FROM transactions WHERE transaction_id = 'rm_sep'")
+    sep = next(m for m in months(db.conn, rw_cfg(rent_window_from="2026-09"), date(2026, 11, 10))
+               if m["month"] == "2026-09")
+    assert sep["recommendation"]["rent_pending"] == 1800

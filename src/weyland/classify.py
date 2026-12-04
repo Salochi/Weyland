@@ -61,6 +61,11 @@ class WaterfallConfig:
     redemption_patterns: tuple[str, ...] = ()  # names of cashback deposits / statement credits
     projection_rate: float = 0.07           # annual return assumed until there's enough history
     projection_min_months: int = 6          # history needed before the measured return is used
+    # Rent window: from this YYYY-MM on, rent (category "rent") and roommate
+    # reimbursements dated on day 1..rent_late_day count toward the previous
+    # month, the month whose end they belong to. None = off (calendar months).
+    rent_window_from: str | None = None
+    rent_late_day: int = 3
 
     @property
     def open_earmarks(self) -> list[dict]:
@@ -153,6 +158,12 @@ def parse_config(data: dict) -> WaterfallConfig:
         labels[key] = tuple(x.lower() for x in v)
     if set(labels["fixed"]) & set(labels["subscriptions"]):
         raise WaterfallConfigError("a category can't be both fixed and a subscription")
+    rw_from = sp.get("rent_window_from")
+    if rw_from is not None and not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", str(rw_from)):
+        raise WaterfallConfigError("spending.rent_window_from must be YYYY-MM")
+    rw_late = sp.get("rent_late_day", 3)
+    if not isinstance(rw_late, int) or isinstance(rw_late, bool) or not 1 <= rw_late <= 10:
+        raise WaterfallConfigError("spending.rent_late_day must be a whole day of the month, 1-10")
     cards = data.get("cards", {})
     try:
         card_lim = {str(k): float(v) for k, v in cards.get("limits", {}).items()}
@@ -178,6 +189,8 @@ def parse_config(data: dict) -> WaterfallConfig:
     return WaterfallConfig(
         projection_rate=proj_rate,
         projection_min_months=proj_min,
+        rent_window_from=str(rw_from) if rw_from else None,
+        rent_late_day=rw_late,
         rewards_cards=rewards_cards,
         redemption_patterns=redemption_patterns,
         accounts=accounts,

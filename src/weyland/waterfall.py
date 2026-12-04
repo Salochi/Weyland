@@ -3,11 +3,13 @@
 Read-only: this recommends transfers, it never moves money.
 
     investable = HYSA at month end − floor − open earmarks − card balances owed at month end
+                 − rent counted in the month but paid from the HYSA after month end
 
 Card balances are replayed to month end the same way as the HYSA (Plaid only
 reports "now"). They are money already spent that still sits in the HYSA until
 autopay or a manual payment pulls it out, so it is not investable. A card in
-credit (negative owed) counts as 0.
+credit (negative owed) counts as 0. Rent that went out on day 1-3 of the next
+month (the rent window, see close.py) is likewise still in the month-end balance.
 
 Roth schedule for IRS tax year Y: the window is the April-Y close through the
 March-(Y+1) close. For close month M in the window:
@@ -88,17 +90,18 @@ def skipped_months(conn: sqlite3.Connection) -> set[str]:
 
 
 def recommend(conn: sqlite3.Connection, cfg: WaterfallConfig, month: str, hysa: float | None,
-              cards_owed: dict[str, float], confirmed_bonus: float) -> dict:
+              cards_owed: dict[str, float], confirmed_bonus: float, rent_pending: float = 0.0) -> dict:
     if hysa is None:
         return {"error": "no month-end HYSA balance"}
     earmarks = [{"name": e["name"], "amount": e["amount"], "due": e["due"]} for e in cfg.open_earmarks]
     held_earmarks = round(sum(e["amount"] for e in earmarks), 2)
     owed = round(sum(max(v, 0.0) for v in cards_owed.values()), 2)
-    investable = round(max(0.0, hysa - cfg.hysa_floor - held_earmarks - owed), 2)
+    rent_pending = round(max(0.0, rent_pending), 2)
+    investable = round(max(0.0, hysa - cfg.hysa_floor - held_earmarks - owed - rent_pending), 2)
     rec: dict = {
         "month": month, "hysa": round(hysa, 2), "floor": cfg.hysa_floor, "earmarks": earmarks,
-        "earmarks_total": held_earmarks, "cards_owed": owed, "investable": investable,
-        "confirmed_bonus": round(confirmed_bonus, 2),
+        "earmarks_total": held_earmarks, "cards_owed": owed, "rent_pending": rent_pending,
+        "investable": investable, "confirmed_bonus": round(confirmed_bonus, 2),
     }
     y = tax_year(month)
     limit = cfg.roth_limits.get(y)

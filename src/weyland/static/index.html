@@ -383,6 +383,7 @@ function waterfallCard(r, next) {
   h += step("− Emergency floor", r.floor, true);
   for (const e of r.earmarks) h += step(`− Earmark: ${esc(e.name)} ${e.due ? `<span class="pill">due ${esc(e.due)}</span>` : ""}`, e.amount, true);
   h += step("− Cards owed at month end", r.cards_owed, true);
+  if (r.rent_pending) h += step("− Rent paid after month end", r.rent_pending, true);
   h += `<div class="row total"><span>Investable</span><span class="v ${r.investable > 0 ? "good" : "muted"}">${usd(r.investable)}</span></div>`;
   if (r.error) return h + `<div class="bad" style="margin-top:10px">${esc(r.error)}</div></div>`;
   const inv = r.investable || 1, pc = (x) => (x / inv * 100).toFixed(2) + "%";
@@ -822,6 +823,11 @@ function renderMonths() {
       extra += `<div class="lbl bad">drift since close: ${esc(Object.entries(m.drift).map(([k, v]) => `${k} ${usd(v.frozen)} → ${usd(v.now)}`).join(", "))}</div>`;
     for (const x of (m.month_end_balance && m.month_end_balance.mismatches) || [])
       extra += `<div class="lbl bad">balance check ${esc(x.date)}: reported ${usd(x.reported)}, transactions say ${usd(x.reconstructed)}</div>`;
+    const rw = m.rent_window || {};
+    for (const x of rw.counted_late || [])
+      extra += `<div class="lbl">${dlabel(x.date)} ${x.cls === "reimbursement" ? "roommate share" : "rent"} counted in this month (rent window)</div>`;
+    for (const x of rw.moved_out || [])
+      extra += `<div class="lbl faint">${dlabel(x.date)} ${x.cls === "reimbursement" ? "roommate share" : "rent"} ${x.to ? `counted in ${esc(mlabel(x.to))}` : "belongs to the closed month before; not counted again"}</div>`;
     for (const b of m.bonus_candidates) {
       extra += b.decision
         ? `<div class="lbl">${dlabel(b.date)} deposit ${usd(b.amount)} = ${esc(b.decision)}${m.status !== "closed" ? ` <a href="#" class="acc" data-bonus="${esc(b.transaction_id)}" data-dec="">undo</a>` : ""}</div>`

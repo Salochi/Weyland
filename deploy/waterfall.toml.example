@@ -43,6 +43,11 @@ subscriptions = ["(?i)^STREAMING SERVICE"]
 [spending]  # which category labels are not "what I bought"
 fixed         = ["rent", "rent_and_utilities", "insurance"]  # required monthly costs (default)
 subscriptions = ["subscriptions"]                            # recurring services (default)
+# Rent window (optional): rent (category "rent") and roommate reimbursements dated
+# on day 1..rent_late_day count toward the month before, so a late rent doesn't
+# land two rents in one month. Applies to closes from rent_window_from on.
+# rent_window_from = "2026-01"
+# rent_late_day    = 3
 
 [cards]
 # Plaid doesn't report a limit for some issuers; fill those in here. Selectors

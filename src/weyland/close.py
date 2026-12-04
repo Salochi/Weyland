@@ -71,6 +71,43 @@ def _month_bounds(month: str) -> tuple[date, date]:
     return date(y, m, 1), date(y, m, monthrange(y, m)[1])
 
 
+def _prev_month(month: str) -> str:
+    y, m = int(month[:4]), int(month[5:7])
+    return f"{y - (m == 1)}-{12 if m == 1 else m - 1:02d}"
+
+
+def is_rent_window_row(r, cfg: WaterfallConfig) -> bool:
+    """Rent or a roommate reimbursement: the rows the rent window moves."""
+    return r.cls == "reimbursement" or (r.cls in ("spending", "refund") and r.category == "rent")
+
+
+def close_month_of(r, cfg: WaterfallConfig) -> str:
+    """The close month a row counts toward.
+
+    Calendar month, except under the rent window: rent and roommate
+    reimbursements dated on day 1..``rent_late_day`` belong to the month
+    before (rent that went out late, Nov 2 2026). Day 25-31 is already in the
+    right month. Only :func:`rows_for_month` decides whether a month uses the
+    window, so months before ``rent_window_from`` keep calendar figures.
+    """
+    m = r.date[:7]
+    if cfg.rent_window_from and int(r.date[8:10]) <= cfg.rent_late_day and is_rent_window_row(r, cfg):
+        return _prev_month(m)
+    return m
+
+
+def rows_for_month(rows: list, cfg: WaterfallConfig, month: str) -> list:
+    """Rows counted in `month`'s close.
+
+    From ``rent_window_from`` on, rows go by :func:`close_month_of`. Earlier
+    months stay on calendar dates; a late rent moved back into one of them
+    (Nov 2 rent for a closed October) is counted in neither month.
+    """
+    if not cfg.rent_window_from or month < cfg.rent_window_from:
+        return [r for r in rows if r.date[:7] == month]
+    return [r for r in rows if close_month_of(r, cfg) == month]
+
+
 BALANCE_TOLERANCE = 1.00
 # A snapshot may lag the posting dates by this many days (weekend postings).
 BALANCE_LAG_DAYS = 2
@@ -234,15 +271,21 @@ def months(conn: sqlite3.Connection, cfg: WaterfallConfig, today: date | None = 
     cards = {a: BalanceReplay(conn, a, credit=True) for a, role in roles.items() if role == "card"}
 
     out = []
+    wait_days = max(cfg.close_grace_days, cfg.rent_late_day if cfg.rent_window_from else 0)
     for m in sorted({r.date[:7] for r in rows} | set(snaps), reverse=True):
         start, end = _month_bounds(m)
-        in_m = [r for r in rows if r.date[:7] == m]
+        in_m = rows_for_month(rows, cfg, m)
         fig = figures(in_m)
+        # rent counted here but dated after month end: still in the month-end balance
+        late_rent = [r for r in in_m if r.date > end.isoformat() and is_rent_window_row(r, cfg)]
+        early = [r for r in rows if r.date[:7] == m and is_rent_window_row(r, cfg) and r not in in_m]
+        rent_pending = round(sum(r.amount for r in late_rent
+                                 if r.account_id == hysa and r.cls in ("spending", "refund")), 2)
         partial = sorted(it for it in cash_items if item_start.get(it, "9999") > start.isoformat())
         blockers = []
-        if today <= end + timedelta(days=cfg.close_grace_days):
+        if today <= end + timedelta(days=wait_days):
             blockers.append("month not over" if today <= end else
-                            f"waiting {cfg.close_grace_days}-day grace for late postings")
+                            f"waiting {wait_days}-day grace for late postings")
         if partial:
             blockers.append("partial history (an institution's data starts mid-month or later)")
         n_review = sum(needs_review(r) for r in in_m)
@@ -275,9 +318,17 @@ def months(conn: sqlite3.Connection, cfg: WaterfallConfig, today: date | None = 
                  "month_end_balance": bal, "cards_owed": owed,
                  "bonus_candidates": [{"transaction_id": r.transaction_id, "date": r.date, "amount": -r.amount,
                                        "decision": r.bonus_decision} for r in in_m if r.bonus_candidate],
+                 "rent_window": {"counted_late": [{"date": r.date, "cls": r.cls} for r in late_rent],
+                                 # to = None: its month predates the window, so it's counted nowhere
+                                 "moved_out": [{"date": r.date, "cls": r.cls,
+                                                "to": (close_month_of(r, cfg)
+                                                       if close_month_of(r, cfg) >= (cfg.rent_window_from or "")
+                                                       else None)}
+                                               for r in early]},
                  "recommendation": None}
         if cfg.start and m >= cfg.start and bal and owed is not None and m not in snaps:
-            entry["recommendation"] = recommend(conn, cfg, m, bal["amount"], owed, fig["bonus"])
+            entry["recommendation"] = recommend(conn, cfg, m, bal["amount"], owed, fig["bonus"],
+                                                rent_pending=rent_pending)
         if m in snaps:
             snap = snaps[m]
             frozen = json.loads(snap["figures_json"])
