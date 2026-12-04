@@ -200,6 +200,29 @@ svg text { font-family: var(--sans); }
           <div class="seg" id="pj-presets"></div>
           <span class="lbl" id="pj-err"></span>
         </div>
+        <div class="filters" style="margin-top:10px">
+          <span class="lbl">Plan</span>
+          <span class="lbl">Roth $</span><input class="inp num pj-plan" id="pj-roth" type="number" min="0" step="50" inputmode="decimal" placeholder="pace" style="width:92px"><span class="lbl">/mo</span>
+          <span class="lbl">Brokerage $</span><input class="inp num pj-plan" id="pj-brokerage" type="number" min="0" step="50" inputmode="decimal" placeholder="pace" style="width:92px"><span class="lbl">/mo</span>
+          <span class="lbl">401(k)</span><input class="inp num pj-plan" id="pj-k401" type="number" min="0" max="100" step="0.5" inputmode="decimal" placeholder="pace" style="width:72px"><span class="lbl">% of pay</span>
+          <span class="lbl" id="pj-k401-info"></span>
+          <button class="btn" id="pj-clear" style="display:none">Clear plan</button>
+          <button class="btn" id="pj-set-toggle" style="margin-left:auto">401(k) settings</button>
+        </div>
+        <div class="lbl" style="margin-top:6px">Blank boxes keep today's pace. What-if only: the plan resets when you reload.</div>
+        <div id="pj-settings" style="display:none;margin-top:12px;border-top:1px solid var(--rule);padding-top:12px">
+          <div class="filters">
+            <span class="lbl">Salary $</span><input class="inp num" id="pj-s-salary" type="number" min="1" step="1000" inputmode="decimal" placeholder="annual gross" style="width:116px">
+            <span class="lbl">Match</span><input class="inp num" id="pj-s-match" type="number" min="0" max="200" step="5" inputmode="decimal" style="width:68px"><span class="lbl">% of the first</span>
+            <input class="inp num" id="pj-s-upto" type="number" min="0" max="100" step="0.5" inputmode="decimal" style="width:68px"><span class="lbl">% of pay</span>
+            <span class="lbl">Paychecks/yr</span><input class="inp num" id="pj-s-periods" type="number" min="1" max="52" step="1" inputmode="numeric" style="width:100px">
+            <span class="lbl">IRS limit $</span><input class="inp num" id="pj-s-limit" type="number" min="1000" step="500" inputmode="decimal" style="width:96px">
+            <button class="btn pri" id="pj-s-save">Save</button>
+            <span class="lbl" id="pj-s-msg"></span>
+          </div>
+          <div class="lbl" style="margin-top:6px">Saved on the server, so every device sees them. Leave paychecks/yr blank to use the count detected from your deposits.
+            Deferrals stop once the IRS limit is reached and the per-paycheck match stops with them (no true-up assumed).</div>
+        </div>
       </div>
     </div>
     <div class="grid" id="pj" style="margin-top:14px"><div class="c s12 empty">Loading…</div></div>
@@ -602,7 +625,7 @@ function renderRewards(d) {
 }
 
 // ---- projections ----------------------------------------------------------------
-const PJ = {loaded: false, months: 120, seq: 0, timer: null, data: null};
+const PJ = {loaded: false, months: 120, seq: 0, timer: null, data: null, settingsFilled: false};
 const PJ_COLORS = {roth: "#f0a868", brokerage: "#8fb3d9", retirement: "#7fcf9a"};
 const PJ_NAMES = {roth: "Roth IRA", brokerage: "Brokerage", retirement: "401(k)"};
 const pct1 = (r) => (r >= 0 ? "+" : "−") + Math.abs(r * 100).toFixed(1) + "%";
@@ -617,6 +640,44 @@ function pjInit() {
   all("#pj-presets button").forEach(b => b.onclick = () => { $("pj-n").value = b.dataset.y; $("pj-unit").value = "12"; pjChanged(0); });
   $("pj-n").oninput = () => pjChanged(350);
   $("pj-unit").onchange = () => pjChanged(0);
+  all(".pj-plan").forEach(i => i.oninput = () => pjChanged(350));
+  $("pj-clear").onclick = () => { all(".pj-plan").forEach(i => i.value = ""); pjChanged(0); };
+  $("pj-set-toggle").onclick = () => { const s = $("pj-settings"); s.style.display = s.style.display === "none" ? "" : "none"; };
+  $("pj-s-save").onclick = pjSaveSettings;
+}
+function pjPlanQuery() {
+  const q = [];
+  for (const [id, k, hi] of [["pj-roth", "roth", 1e6], ["pj-brokerage", "brokerage", 1e6], ["pj-k401", "retirement_pct", 100]]) {
+    const raw = $(id).value.trim(); if (raw === "") continue;
+    const v = +raw;
+    if (!Number.isFinite(v) || v < 0 || v > hi) return null;
+    q.push(`${k}=${encodeURIComponent(v)}`);
+  }
+  $("pj-clear").style.display = q.length ? "" : "none";
+  return q.length ? "&" + q.join("&") : "";
+}
+function pjFillSettings(s, detected) {
+  $("pj-s-salary").value = s.salary ?? ""; $("pj-s-match").value = s.match_pct; $("pj-s-upto").value = s.match_up_to_pct;
+  $("pj-s-periods").value = s.periods ?? ""; $("pj-s-limit").value = s.limit;
+  $("pj-s-periods").placeholder = detected ? `auto (${detected})` : "none found";
+}
+async function pjSaveSettings() {
+  const v = (id) => $(id).value.trim();
+  const body = {salary: v("pj-s-salary") || null, match_pct: v("pj-s-match") || 0, match_up_to_pct: v("pj-s-upto") || 0,
+                periods: v("pj-s-periods") || null, limit: v("pj-s-limit") || 24500};
+  $("pj-s-msg").textContent = "Saving…";
+  try { const s = await api("/api/projections/settings", body); pjFillSettings(s, PJ.data && PJ.data.k401.detected_periods);
+        $("pj-s-msg").innerHTML = `<span class="good">Saved</span>`; loadProjections(); }
+  catch (e) { $("pj-s-msg").innerHTML = `<span class="bad">${esc(e.message)}</span>`; }
+}
+function pjK401Info(k) {
+  const p = k.plan, el = $("pj-k401-info");
+  if (!p) { el.textContent = ""; return; }
+  if (!p.ready) { el.innerHTML = `<span class="warn">set your ${esc(p.missing)} in 401(k) settings; using today's pace</span>`; return; }
+  let s = `${usd(p.employee_per_paycheck)} + ${usd(p.match_per_paycheck)} match per paycheck (of ${usd(p.gross_per_paycheck)} gross, ${p.periods}/yr)`;
+  if (p.capped) s += ` · <span class="warn">over the ${usd0(p.limit)} IRS limit (${p.limit_pct}%): deferrals stop early in the year${p.match_lost > 0 ? `, forfeiting ${usd0(p.match_lost)} of match` : ""}</span>`;
+  else if (p.missing_match) s += ` · <span class="warn">below ${p.full_match_pct}%, so some match is left on the table</span>`;
+  el.innerHTML = s;
 }
 function pjValid() {
   const m = pjMonths();
@@ -627,16 +688,20 @@ function pjValid() {
 }
 function pjChanged(delay) {
   const m = pjValid(); if (m == null) return;
+  if (pjPlanQuery() == null) { $("pj-err").innerHTML = `<span class="warn">plan amounts must be ≥ 0 (401(k) 0–100%)</span>`; return; }
   clearTimeout(PJ.timer); PJ.timer = setTimeout(() => { PJ.months = m; loadProjections(); }, delay);
 }
 async function loadProjections() {
   if (!PJ.loaded) { pjInit(); PJ.loaded = true; PJ.months = pjValid() || PJ.months; }
-  const seq = ++PJ.seq;
+  const seq = ++PJ.seq, plan = pjPlanQuery();
+  if (plan == null) return;
   let d;
-  try { d = await api(`/api/projections?months=${PJ.months}`); }
+  try { d = await api(`/api/projections?months=${PJ.months}${plan}`); }
   catch (e) { $("pj").innerHTML = `<div class="c s12 bad">Projections unavailable: ${esc(e.message)}</div>`; return; }
   if (seq !== PJ.seq) return;  // a newer horizon is already on its way
-  PJ.data = d; renderProjections(d);
+  PJ.data = d;
+  if (!PJ.settingsFilled) { pjFillSettings(d.k401.settings, d.k401.detected_periods); PJ.settingsFilled = true; }
+  pjK401Info(d.k401); renderProjections(d);
 }
 function pjRateLine(a, d) {
   const m = a.rate.measured;
@@ -651,8 +716,9 @@ function renderProjections(d) {
     $("pj").innerHTML = `<div class="c s12 empty">No Roth, brokerage or 401(k) account is mapped in waterfall.toml.</div>`; return;
   }
   const t = d.total, when = horizonTxt(d.months);
-  let h = `<div class="c s4"><div class="h">In ${esc(when)} <span class="sub">all three, if today's pace holds</span></div>
-    <div class="big num">${usd0(t.final)}</div><div class="lbl">from ${usd0(t.balance)} today</div>
+  const vsPace = d.plan_active ? ` · <span class="${t.final >= d.pace_total.final ? "good" : "bad"}">${t.final >= d.pace_total.final ? "+" : "−"}${usd0(Math.abs(t.final - d.pace_total.final))}</span> vs today's pace (${usd0(d.pace_total.final)})` : "";
+  let h = `<div class="c s4"><div class="h">In ${esc(when)} <span class="sub">${!d.plan_active ? "all three, if today's pace holds" : d.accounts.every(a => a.planned != null) ? "all three, on your plan" : "your plan where set, today's pace elsewhere"}</span></div>
+    <div class="big num">${usd0(t.final)}</div><div class="lbl">from ${usd0(t.balance)} today${vsPace}</div>
     <div class="row" style="margin-top:10px"><span class="muted">Today</span><span class="v">${usd0(t.balance)}</span></div>
     <div class="row"><span class="muted">+ Contributions</span><span class="v">${usd0(t.contributed)}</span></div>
     <div class="row"><span class="muted">+ Growth</span><span class="v ${t.growth >= 0 ? "good" : "bad"}">${usd0(t.growth)}</span></div>
@@ -662,14 +728,16 @@ function renderProjections(d) {
       <span><span class="dot" style="background:#b07d52"></span>contributions</span><span><span class="dot" style="background:#7fcf9a"></span>growth</span></div></div>
     <div class="c s8"><div class="h">Projected balance <span class="sub">stacked by account · hover for values</span></div>
     <svg id="pj-chart" width="100%" height="230" viewBox="0 0 800 230" preserveAspectRatio="none" style="display:block"></svg>
-    <div class="legend muted">${d.accounts.map(a => `<span><span class="dot" style="background:${PJ_COLORS[a.role]}"></span>${esc(PJ_NAMES[a.role] || a.label)}</span>`).join("")}</div></div>`;
+    <div class="legend muted">${d.accounts.map(a => `<span><span class="dot" style="background:${PJ_COLORS[a.role]}"></span>${esc(PJ_NAMES[a.role] || a.label)}</span>`).join("")}${d.plan_active ? `<span><span class="dot" style="background:none;border-top:2px dashed #989aa0;height:0;width:14px"></span>total at today's pace</span>` : ""}</div></div>`;
   for (const a of d.accounts) {
     const est = a.estimated ? ` <span class="pill warn" data-tip="401(k) login is broken: balance includes estimated paycheck contributions">est.</span>` : "";
     const src = a.rate.source === "measured" ? `<span class="pill good">measured</span>` : `<span class="pill">assumed</span>`;
     h += `<div class="c s4" style="border-top:2px solid ${PJ_COLORS[a.role]}"><div class="h">${esc(PJ_NAMES[a.role] || a.role)} <span class="sub">${esc(a.label)}</span></div>
       <div class="mid num">${usd0(a.final)}</div><div class="lbl">in ${esc(when)} · today ${usd0(a.balance)}${est}</div>
       <div class="row" style="margin-top:10px"><span class="muted">Return ${src}</span><span class="v ${a.rate.annual >= 0 ? "good" : "bad"}">${pct1(a.rate.annual)}/yr</span></div>
-      <div class="row"><span class="muted">Contributions</span><span class="v">${usd(a.contribution.monthly)}/mo</span></div>
+      ${a.planned != null ? `<div class="row"><span class="muted">Contributions <span class="pill acc">plan</span></span><span class="v">${usd(a.monthly)}/mo</span></div>
+      <div class="row"><span class="muted">Today's pace</span><span class="v muted">${usd(a.contribution.monthly)}/mo</span></div>`
+      : `<div class="row"><span class="muted">Contributions</span><span class="v">${usd(a.contribution.monthly)}/mo</span></div>`}
       <div class="row"><span class="muted">Contributed by then</span><span class="v">${usd0(a.contributed)}</span></div>
       <div class="row"><span class="muted">Growth by then</span><span class="v ${a.growth >= 0 ? "good" : "bad"}">${usd0(a.growth)}</span></div>
       <div class="lbl" style="margin-top:8px">${pjRateLine(a, d)}.
@@ -677,7 +745,8 @@ function renderProjections(d) {
   }
   h += `<div class="c s12"><div class="h">Fine print</div><div class="lbl">
     A constant-rate toy, not a forecast: each account compounds monthly at one fixed annual return and keeps receiving money at its
-    recent pace (the last 12 months, or first-to-last deposit for an account with less history than that). Markets don't move in straight lines, contribution limits change, and the Roth installment plan isn't modelled
+    recent pace (the last 12 months, or first-to-last deposit for an account with less history than that), unless you enter a plan.
+    A 401(k) plan is your % of salary (capped at the IRS limit) plus the single-tier match from 401(k) settings; raises aren't modelled. Markets don't move in straight lines, contribution limits change, and the Roth installment plan isn't modelled
     here. The measured return strips out deposits (Modified Dietz) and needs ${d.min_months}+ months of daily balances before it's used;
     until then the assumed ${pct1(d.assumed_rate)}/yr from <span class="num">[projections] rate</span> in waterfall.toml stands in.
     Nothing here feeds the close or the waterfall.</div></div>`;
@@ -686,7 +755,7 @@ function renderProjections(d) {
 }
 function drawProjection(d) {
   const s = $("pj-chart"); if (!s) return;
-  const W = 800, H = 206, L = 0, n = d.months, peak = Math.max(1, ...d.total.series);
+  const W = 800, H = 206, L = 0, n = d.months, peak = Math.max(1, ...d.total.series, ...(d.plan_active ? d.pace_total.series : []));
   // round gridlines: 1/2/2.5/5 × 10^k, about four of them
   const raw = peak / 4, mag = 10 ** Math.floor(Math.log10(raw));
   const unit = [1, 2, 2.5, 5, 10].map(f => f * mag).find(u => u >= raw);
@@ -706,12 +775,15 @@ function drawProjection(d) {
     g += `<path d="M${up.join(" L")}" fill="none" stroke="${PJ_COLORS[a.role]}" stroke-width="1.6" vector-effect="non-scaling-stroke"/>`;
     hi.forEach((v, i) => base[i] = v);
   }
+  if (d.plan_active)
+    g += `<path d="M${d.pace_total.series.map((v, i) => `${x(i).toFixed(1)} ${y(v).toFixed(1)}`).join(" L")}" fill="none" stroke="#989aa0" stroke-width="1.4" stroke-dasharray="5 4" vector-effect="non-scaling-stroke"/>`;
   // hover columns: one per step, thinned so long horizons stay light
   const step = Math.max(1, Math.round(n / 60)), today = new Date(d.today + "T00:00:00");
   for (let i = 0; i <= n; i += step) {
     const dt = new Date(today.getFullYear(), today.getMonth() + i, 1);
     const tipTxt = `<b>${MON[dt.getMonth()]} ${dt.getFullYear()}</b> · ${esc(i ? "+" + horizonTxt(i) : "today")}<br>` +
-      d.accounts.map(a => `${esc(PJ_NAMES[a.role])} ${usd0(a.series[i])}`).join("<br>") + `<br><b>Total ${usd0(d.total.series[i])}</b>`;
+      d.accounts.map(a => `${esc(PJ_NAMES[a.role])} ${usd0(a.series[i])}`).join("<br>") + `<br><b>Total ${usd0(d.total.series[i])}</b>` +
+      (d.plan_active ? `<br><span class="muted">at today's pace ${usd0(d.pace_total.series[i])}</span>` : "");
     const w = (W - L) / n * step;
     g += `<rect x="${Math.max(0, x(i) - w / 2)}" y="0" width="${w}" height="${H}" fill="transparent" data-tip="${esc(tipTxt)}"/>`;
   }

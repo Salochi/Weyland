@@ -48,6 +48,7 @@ import json
 import sqlite3
 from calendar import monthrange
 from datetime import date, timedelta
+from itertools import combinations
 from typing import Any
 
 from .classify import WaterfallConfig, classify, resolve_roles
@@ -73,6 +74,14 @@ def _month_bounds(month: str) -> tuple[date, date]:
 BALANCE_TOLERANCE = 1.00
 # A snapshot may lag the posting dates by this many days (weekend postings).
 BALANCE_LAG_DAYS = 2
+# Recent snapshots that vote on the replay anchor (see BalanceReplay). An anchor
+# other than Plaid's current needs at least ANCHOR_QUORUM votes, so a few stale
+# snapshots can't outvote it.
+ANCHOR_WINDOW = 14
+ANCHOR_QUORUM = 5
+# A lagging snapshot may have skipped any subset of its last LAG days' postings,
+# but only when there are few enough of them to try every subset.
+LAG_SUBSET_MAX = 10
 
 
 def _hysa_id(conn: sqlite3.Connection, cfg: WaterfallConfig) -> str | None:
@@ -85,34 +94,83 @@ class BalanceReplay:
     Depository accounts: balance = current + later amounts (amount > 0 left).
     Credit cards (``credit=True``): Plaid's ``current`` is the amount owed and
     a purchase (amount > 0) raised it, so owed = current − later amounts.
+
+    Anchor: Plaid's ``current`` can include a charge whose transaction hasn't
+    synced yet (seen on a card, Dec 2026). Anchoring on it would shift every past date by
+    that charge and fail every snapshot. So the recent snapshots vote: the
+    anchor is the one most of them agree with, provided it reaches a quorum;
+    otherwise, and on ties, Plaid's ``current`` stands.
+    ``reported_current`` keeps Plaid's value; ``anchor_offset`` is the gap.
     """
 
     def __init__(self, conn: sqlite3.Connection, account_id: str, credit: bool = False):
         self.sign = -1 if credit else 1
         row = conn.execute("SELECT current FROM accounts WHERE account_id=?", (account_id,)).fetchone()
-        self.current = row[0] if row else None
+        self.reported_current = self.current = row[0] if row else None
         self.txns = [(r[0], r[1]) for r in conn.execute(
             "SELECT date, amount FROM transactions WHERE account_id=? AND pending=0", (account_id,))]
         self.snaps = [(r[0], r[1]) for r in conn.execute(
             "SELECT date, current FROM balance_snapshots WHERE account_id=? AND current IS NOT NULL "
             "ORDER BY date", (account_id,))]
+        if self.current is not None:
+            self.current = self._consensus_anchor(self.current)
+        self.anchor_offset = (0.0 if self.current is None or self.reported_current is None
+                              else round(self.reported_current - self.current, 2))
+
+    def _later(self, d: str) -> float:
+        return sum(a for dt, a in self.txns if dt > d)
+
+    def _value(self, base: float, d: str) -> float:
+        return round(base + self.sign * self._later(d), 2)
+
+    def _matches(self, base: float, d: str, reported: float) -> bool:
+        day = date.fromisoformat(d)
+        if any(abs(self._value(base, (day - timedelta(days=k)).isoformat()) - reported) <= BALANCE_TOLERANCE
+               for k in range(BALANCE_LAG_DAYS + 1)):
+            return True
+        # The bank applied some of the last LAG days' postings but not others
+        # (Dec 1 2026: Nov 30's other postings were in, the interest wasn't yet).
+        lo = (day - timedelta(days=BALANCE_LAG_DAYS)).isoformat()
+        recent = [a for dt, a in self.txns if lo < dt <= d]
+        if not recent or len(recent) > LAG_SUBSET_MAX:
+            return False
+        v = self._value(base, d)
+        return any(abs(v + self.sign * sum(c) - reported) <= BALANCE_TOLERANCE
+                   for n in range(1, len(recent) + 1) for c in combinations(recent, n))
+
+    def _consensus_anchor(self, current: float) -> float:
+        recent = self.snaps[-ANCHOR_WINDOW:]
+        if not recent:
+            return current
+
+        def votes(base: float) -> int:
+            return sum(self._matches(base, d, rep) for d, rep in recent)
+
+        best, best_votes = current, votes(current)
+        for d, rep in recent:
+            day = date.fromisoformat(d)
+            for k in range(BALANCE_LAG_DAYS + 1):
+                # the base that makes this snapshot exact as the balance at d-k
+                base = round(rep - self.sign * self._later((day - timedelta(days=k)).isoformat()), 2)
+                if abs(base - best) <= BALANCE_TOLERANCE:
+                    continue
+                n = votes(base)
+                if n >= ANCHOR_QUORUM and n > best_votes:  # strictly more: Plaid's current wins ties
+                    best, best_votes = base, n
+        return best
 
     def at(self, d: str) -> float | None:
         if self.current is None:
             return None
-        return round(self.current + self.sign * sum(a for dt, a in self.txns if dt > d), 2)
+        return self._value(self.current, d)
 
     def mismatches(self, start: str, end: str) -> list[dict]:
         """Snapshots in [start, end] that don't match the reconstruction."""
-        out = []
-        for d, reported in self.snaps:
-            if not start <= d <= end:
-                continue
-            day = date.fromisoformat(d)
-            cands = [self.at((day - timedelta(days=k)).isoformat()) for k in range(BALANCE_LAG_DAYS + 1)]
-            if all(c is None or abs(c - reported) > BALANCE_TOLERANCE for c in cands):
-                out.append({"date": d, "reported": reported, "reconstructed": cands[0]})
-        return out
+        if self.current is None:
+            return []
+        return [{"date": d, "reported": reported, "reconstructed": self.at(d)}
+                for d, reported in self.snaps
+                if start <= d <= end and not self._matches(self.current, d, reported)]
 
 
 def figures(rows: list) -> dict:

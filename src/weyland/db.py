@@ -174,6 +174,13 @@ CREATE TABLE IF NOT EXISTS sync_results (
     at         TEXT NOT NULL,
     PRIMARY KEY (item_id, product)
 );
+
+-- Small user-entered settings (JSON values), e.g. the Projections tab's 401(k) inputs.
+CREATE TABLE IF NOT EXISTS app_settings (
+    key    TEXT PRIMARY KEY,
+    value  TEXT NOT NULL,
+    at     TEXT NOT NULL
+);
 """
 
 

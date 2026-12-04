@@ -3,7 +3,8 @@ from datetime import date
 import pytest
 
 from weyland.classify import WaterfallConfigError, parse_config
-from weyland.projections import contribution_pace, inflows, measured_return, project, projections
+from weyland.projections import (contribution_pace, detected_periods, inflows, measured_return, plan_401k, project,
+                                  projections, validate_401k_settings)
 
 from test_classify import _db
 from test_close import seed
@@ -154,6 +155,85 @@ def test_projections_use_half_synced_401k_estimate(tmp_path):
     assert k["contribution"]["window_days"] == (date(2026, 9, 4) - date(2026, 7, 24)).days
 
 
+S401 = {"salary": 78000.0, "match_pct": 100.0, "match_up_to_pct": 6.0, "periods": None, "limit": 24500.0}
+
+
+def test_plan_401k_match_and_limit():
+    p = plan_401k(10, S401, 26)
+    assert p["ready"] and p["gross_per_paycheck"] == 3000 and p["employee_per_paycheck"] == 300
+    assert p["match_per_paycheck"] == 180 and p["employee_annual"] == 7800 and p["match_annual"] == 4680
+    assert p["monthly"] == round((7800 + 4680) / 12, 2) and not p["capped"] and not p["missing_match"]
+    # below the match ceiling: matched one-for-one, flagged as leaving match on the table
+    p = plan_401k(4, S401, 26)
+    assert p["match_annual"] == 3120 and p["missing_match"]
+    # a 50% match on the first 6%
+    assert plan_401k(6, {**S401, "match_pct": 50}, 26)["match_annual"] == 2340
+    # past the IRS limit: deferrals stop after paycheck 21 ($1,200 x 20 + $500), and the match stops with them
+    p = plan_401k(40, S401, 26)
+    assert p["capped"] and p["employee_annual"] == 24500 and p["employee_per_paycheck"] == 1200
+    assert p["limit_pct"] == pytest.approx(31.41, abs=0.01)
+    assert p["match_annual"] == 20 * 180 + 180 and p["match_lost"] == 4680 - 3780
+    # exactly at the limit isn't "capped" and loses nothing
+    p = plan_401k(24500 / 78000 * 100, S401, 26)
+    assert not p["capped"] and p["match_lost"] == 0
+    # big salary: limit hit after 6.37 checks; the partial 7th check's deferral is still matched in full
+    big = plan_401k(10, {**S401, "salary": 1_000_000.0}, 26)
+    per = 1_000_000 / 26
+    assert big["employee_annual"] == 24500
+    assert big["match_annual"] == pytest.approx(6 * per * 0.06 + min(24500 - 6 * per * 0.10, per * 0.06), abs=0.01)
+    # missing inputs say what's missing
+    assert plan_401k(10, {**S401, "salary": None}, 26)["missing"] == "salary"
+    assert plan_401k(10, S401, None)["missing"] == "pay periods"
+
+
+def test_detected_periods():
+    biweekly = [f"2026-{m:02d}-{d:02d}" for m, d in ((7, 3), (7, 17), (7, 31), (8, 14), (8, 28), (9, 11))]
+    assert detected_periods(biweekly) == 26
+    assert detected_periods(["2026-07-01", "2026-07-15", "2026-08-01", "2026-08-15", "2026-09-01"]) == 24
+    assert detected_periods(["2026-07-01", "2026-08-01", "2026-09-01"]) == 12
+    assert detected_periods(["2026-07-01", "2026-07-15"]) is None
+
+
+def test_validate_401k_settings():
+    ok = validate_401k_settings({"salary": "78000", "match_pct": 100, "match_up_to_pct": 6, "periods": "",
+                                 "limit": 24500})
+    assert ok == {**S401}
+    assert validate_401k_settings({**S401, "periods": 26})["periods"] == 26
+    for bad, msg in (({"salary": -5}, "salary"), ({"match_pct": "x"}, "match_pct"), ({"periods": 26.5}, "whole"),
+                     ({"match_up_to_pct": 101}, "match_up_to_pct"), ({"limit": None}, "limit")):
+        with pytest.raises(ValueError, match=msg):
+            validate_401k_settings({**S401, **bad})
+
+
+def test_projections_plan_overrides_pace(tmp_path):
+    db = _db(tmp_path)
+    seed(db)
+    c = parse_config(_invest(db))
+    for m in range(1, 11):
+        _itx(db, f"d{m}", "brk", f"2026-{m:02d}-06", -100, "cash", "deposit")
+    base = projections(db.conn, c, 24, TODAY)
+    assert not base["plan_active"] and base["pace_total"]["series"] == base["total"]["series"]
+    p = projections(db.conn, c, 24, TODAY, plan={"brokerage": 1500, "roth": None})
+    brk = next(a for a in p["accounts"] if a["role"] == "brokerage")
+    roth = next(a for a in p["accounts"] if a["role"] == "roth")
+    assert p["plan_active"] and brk["planned"] == 1500 and brk["monthly"] == 1500 and brk["contributed"] == 36000
+    assert roth["planned"] is None and roth["monthly"] == roth["contribution"]["monthly"]
+    assert p["pace_total"]["final"] == base["total"]["final"] and p["total"]["final"] > base["total"]["final"]
+    # the 401(k) plan needs saved settings; without them it falls back to pace and says what's missing
+    p = projections(db.conn, c, 24, TODAY, plan={"retirement_pct": 10})
+    k = next(a for a in p["accounts"] if a["role"] == "retirement")
+    assert k["planned"] is None and p["k401"]["plan"]["missing"] == "salary"
+    db.conn.execute("INSERT INTO app_settings(key, value, at) VALUES ('projection_401k', ?, 'x')",
+                    ('{"salary": 78000, "match_pct": 100, "match_up_to_pct": 6, "periods": 26, "limit": 24500}',))
+    p = projections(db.conn, c, 24, TODAY, plan={"retirement_pct": 10})
+    k = next(a for a in p["accounts"] if a["role"] == "retirement")
+    assert k["planned"] == round((7800 + 4680) / 12, 2) and p["k401"]["plan"]["periods"] == 26
+    # an override beats the detected count
+    db.conn.execute("UPDATE app_settings SET value=? WHERE key='projection_401k'",
+                    ('{"salary": 78000, "match_pct": 100, "match_up_to_pct": 6, "periods": 24, "limit": 24500}',))
+    assert projections(db.conn, c, 12, TODAY, plan={"retirement_pct": 10})["k401"]["plan"]["gross_per_paycheck"] == 3250
+
+
 def test_projections_api(tmp_path):
     import httpx
     from fastapi.testclient import TestClient
@@ -181,3 +261,16 @@ def test_projections_api(tmp_path):
     assert c.get("/api/projections?months=0", headers=h).status_code == 400
     assert c.get("/api/projections?months=601", headers=h).status_code == 400
     assert 'data-v="projections"' in c.get("/", headers=h).text
+    # plan params (this config maps no investment accounts, so only the 401(k) math comes back)
+    p = c.get("/api/projections?months=12&brokerage=2000&retirement_pct=8", headers=h).json()
+    assert not p["accounts"] and p["k401"]["plan"]["missing"] == "salary"
+    assert c.get("/api/projections?roth=-1", headers=h).status_code == 400
+    assert c.get("/api/projections?retirement_pct=101", headers=h).status_code == 400
+    # settings: same-origin header required, validated, persisted
+    body = {"salary": 78000, "match_pct": 100, "match_up_to_pct": 6, "periods": None, "limit": 24500}
+    assert c.post("/api/projections/settings", headers=h, json=body).status_code == 400
+    hx = {**h, "x-weyland": "1"}
+    assert c.post("/api/projections/settings", headers=hx, json={**body, "salary": -1}).status_code == 400
+    assert c.post("/api/projections/settings", headers=hx, json=body).json()["salary"] == 78000
+    p = c.get("/api/projections?months=12&retirement_pct=10", headers=h).json()
+    assert p["k401"]["settings"]["match_up_to_pct"] == 6

@@ -14,6 +14,12 @@ Per account:
 - **Projection.** Monthly compounding at the annual rate, contribution added at
   each month end, starting from today's balance (the estimate for a half-synced
   401(k)).
+- **Plan (what-if).** Optional planned contributions replace the pace: Roth and
+  brokerage in $/month, the 401(k) as a % of each paycheck. The 401(k) plan uses
+  the saved salary, single-tier employer match and IRS employee limit
+  (``app_settings`` key ``projection_401k``); pay periods per year come from the
+  detected paychecks unless overridden. The total at today's pace is returned
+  alongside for comparison.
 
 Plaid's investment sign convention (checked on real data): a cash ``deposit``
 or a ``transfer`` in is negative, a 401(k) ``contribution`` buy is positive.
@@ -23,8 +29,10 @@ of performance rather than counting as money taken out.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import date, timedelta
+from statistics import median
 
 from .classify import WaterfallConfig, classify
 from .dashboard import accounts, retirement_estimates
@@ -33,6 +41,9 @@ ROLES = ("roth", "brokerage", "retirement")
 DAYS_PER_MONTH = 365.25 / 12
 PACE_DAYS = 365
 MAX_MONTHS = 600
+SETTINGS_KEY = "projection_401k"
+DEFAULT_401K = {"salary": None, "match_pct": 0.0, "match_up_to_pct": 0.0, "periods": None, "limit": 24500.0}
+PERIODS = (52, 26, 24, 12)  # weekly, biweekly, semi-monthly, monthly
 
 
 def inflows(conn: sqlite3.Connection, account_id: str) -> list[tuple[str, float]]:
@@ -95,6 +106,75 @@ def contribution_pace(flows: list[tuple[str, float]], today: date) -> dict:
             "paid_in": round(paid, 2), "count": len(recent)}
 
 
+def load_401k_settings(conn: sqlite3.Connection) -> dict:
+    row = conn.execute("SELECT value FROM app_settings WHERE key=?", (SETTINGS_KEY,)).fetchone()
+    return {**DEFAULT_401K, **(json.loads(row[0]) if row else {})}
+
+
+def validate_401k_settings(b: dict) -> dict:
+    """Clean user input; raise ValueError with a readable message."""
+    def num(k, lo, hi, allow_none=False):
+        v = b.get(k)
+        if v is None or v == "":
+            if allow_none:
+                return None
+            raise ValueError(f"{k} is required")
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            raise ValueError(f"{k} must be a number") from None
+        if not lo <= v <= hi:
+            raise ValueError(f"{k} must be {lo:g}..{hi:g}")
+        return v
+    out = {"salary": num("salary", 1, 10_000_000, True), "match_pct": num("match_pct", 0, 200),
+           "match_up_to_pct": num("match_up_to_pct", 0, 100), "limit": num("limit", 1000, 200_000)}
+    per = num("periods", 1, 52, True)
+    if per is not None and per != int(per):
+        raise ValueError("periods must be a whole number")
+    out["periods"] = None if per is None else int(per)
+    return out
+
+
+def detected_periods(paydays: list[str]) -> int | None:
+    """Pay periods per year from the median gap between the last few regular paychecks."""
+    ds = sorted({date.fromisoformat(d) for d in paydays})[-9:]
+    if len(ds) < 3:
+        return None
+    gap = median((b - a).days for a, b in zip(ds, ds[1:]))
+    if gap <= 0:
+        return None
+    guess = 365.25 / gap
+    return min(PERIODS, key=lambda p: abs(p - guess))
+
+
+def plan_401k(pct: float, s: dict, periods: int | None) -> dict:
+    """Employee contribution at pct% of pay (capped at the IRS limit) plus single-tier match."""
+    out = {"pct": pct, "periods": periods, "salary": s["salary"], "limit": s["limit"]}
+    if not s["salary"] or not periods:
+        return {**out, "ready": False, "monthly": None,
+                "missing": "salary" if not s["salary"] else "pay periods"}
+    salary = s["salary"]
+    gross = salary / periods
+    wanted = salary * pct / 100
+    # Paycheck by paycheck: deferrals stop once the IRS limit is reached, and the per-paycheck match
+    # stops with them (no true-up), so front-loading past the limit forfeits some match.
+    employee = match = 0.0
+    for _ in range(periods):
+        d = min(gross * pct / 100, s["limit"] - employee)
+        if d <= 0:
+            break
+        employee += d
+        match += min(d, gross * s["match_up_to_pct"] / 100) * s["match_pct"] / 100
+    full_match = salary * min(pct, s["match_up_to_pct"]) / 100 * s["match_pct"] / 100
+    return {**out, "ready": True, "gross_per_paycheck": round(salary / periods, 2),
+            "employee_per_paycheck": round(wanted / periods, 2), "match_per_paycheck": round(match / periods, 2),
+            "employee_annual": round(employee, 2), "match_annual": round(match, 2),
+            "capped": wanted > s["limit"] + 0.005, "limit_pct": round(s["limit"] / salary * 100, 2),
+            "match_lost": round(max(full_match - match, 0.0), 2),
+            "full_match_pct": s["match_up_to_pct"], "missing_match": pct < s["match_up_to_pct"],
+            "monthly": round((employee + match) / 12, 2)}
+
+
 def project(balance: float, annual: float, monthly: float, months: int) -> list[float]:
     """Balance at each month end for months 0..N (month 0 = today)."""
     m = (1 + annual) ** (1 / 12) - 1
@@ -107,11 +187,19 @@ def project(balance: float, annual: float, monthly: float, months: int) -> list[
 
 
 def projections(conn: sqlite3.Connection, cfg: WaterfallConfig, months: int = 120,
-                today: date | None = None) -> dict:
+                today: date | None = None, plan: dict | None = None) -> dict:
+    """plan: optional {"roth": $/mo, "brokerage": $/mo, "retirement_pct": % of each paycheck}."""
     today = today or date.today()
     months = max(1, min(int(months), MAX_MONTHS))
+    plan = {k: v for k, v in (plan or {}).items() if v is not None}
     accts = accounts(conn, cfg)
-    retirement_estimates(conn, accts, classify(conn, cfg, today=today))
+    rows = classify(conn, cfg, today=today)
+    retirement_estimates(conn, accts, rows)
+    settings = load_401k_settings(conn)
+    detected = detected_periods([r.date for r in rows if r.cls == "paycheck" and r.date <= today.isoformat()
+                                 and (not r.bonus_candidate or r.bonus_decision == "paycheck")])
+    periods = settings["periods"] or detected
+    k401 = plan_401k(plan["retirement_pct"], settings, periods) if "retirement_pct" in plan else None
     out = []
     for a in accts:
         if a["role"] not in ROLES or a["current"] is None:
@@ -124,21 +212,30 @@ def projections(conn: sqlite3.Connection, cfg: WaterfallConfig, months: int = 12
         annual = meas["annual"] if meas is not None and use_measured else cfg.projection_rate
         est_flows = [(d, est["per_paycheck"]) for d in est["paychecks"]] if est else []
         pace = contribution_pace(flows + est_flows, today)
-        series = project(balance, annual, pace["monthly"], months)
-        contributed = round(pace["monthly"] * months, 2)
+        planned = (k401 or {}).get("monthly") if a["role"] == "retirement" else plan.get(a["role"])
+        monthly = pace["monthly"] if planned is None else planned
+        series = project(balance, annual, monthly, months)
+        contributed = round(monthly * months, 2)
         out.append({"account_id": a["account_id"], "role": a["role"], "label": a["label"],
                     "institution": a["institution"], "balance": round(balance, 2), "estimated": bool(est),
                     "rate": {"annual": annual, "source": "measured" if use_measured else "assumed",
                              "measured": meas},
-                    "contribution": pace, "final": series[-1], "contributed": contributed,
-                    "growth": round(series[-1] - balance - contributed, 2), "series": series})
+                    "contribution": pace, "planned": planned, "monthly": monthly,
+                    "final": series[-1], "contributed": contributed,
+                    "growth": round(series[-1] - balance - contributed, 2), "series": series,
+                    "pace_series": project(balance, annual, pace["monthly"], months) if planned is not None else series})
     order = {r: i for i, r in enumerate(ROLES)}
     out.sort(key=lambda p: (order[p["role"]], p["label"]))
     total_series = [round(sum(p["series"][i] for p in out), 2) for i in range(months + 1)]
     bal = round(sum(p["balance"] for p in out), 2)
     contributed = round(sum(p["contributed"] for p in out), 2)
+    pace_total = [round(sum(p["pace_series"][i] for p in out), 2) for i in range(months + 1)]
+    for p in out:
+        del p["pace_series"]
     return {"today": today.isoformat(), "months": months,
             "assumed_rate": cfg.projection_rate, "min_months": cfg.projection_min_months,
-            "accounts": out,
+            "accounts": out, "plan_active": any(p["planned"] is not None for p in out),
+            "k401": {"settings": settings, "detected_periods": detected, "plan": k401},
+            "pace_total": {"final": pace_total[-1], "series": pace_total},
             "total": {"balance": bal, "final": total_series[-1], "contributed": contributed,
                       "growth": round(total_series[-1] - bal - contributed, 2), "series": total_series}}

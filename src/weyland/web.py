@@ -421,15 +421,36 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
             raise HTTPException(400, str(e)) from e
 
     @app.get("/api/projections")
-    def projections(months: int = 120, _: str = Depends(user)) -> dict:
+    def projections(months: int = 120, roth: float | None = None, brokerage: float | None = None,
+                    retirement_pct: float | None = None, _: str = Depends(user)) -> dict:
         from .classify import WaterfallConfigError
         from .projections import MAX_MONTHS, projections as build
         if not 1 <= months <= MAX_MONTHS:
             raise HTTPException(400, f"months must be 1..{MAX_MONTHS}")
+        for k, v in (("roth", roth), ("brokerage", brokerage)):
+            if v is not None and not 0 <= v <= 1_000_000:
+                raise HTTPException(400, f"{k} must be 0..1000000 $/month")
+        if retirement_pct is not None and not 0 <= retirement_pct <= 100:
+            raise HTTPException(400, "retirement_pct must be 0..100")
         try:
-            return build(db.conn, _cfg(), months)
+            return build(db.conn, _cfg(), months,
+                         plan={"roth": roth, "brokerage": brokerage, "retirement_pct": retirement_pct})
         except WaterfallConfigError as e:
             raise HTTPException(503, f"waterfall config: {e}") from e
+
+    @app.post("/api/projections/settings")
+    async def projection_settings(request: Request, _: str = Depends(user), __=Depends(same_origin)) -> dict:
+        from .db import now_iso
+        from .projections import SETTINGS_KEY, validate_401k_settings
+        try:
+            body = await request.json()
+            clean = validate_401k_settings(body if isinstance(body, dict) else {})
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        db.conn.execute("INSERT OR REPLACE INTO app_settings(key, value, at) VALUES (?,?,?)",
+                        (SETTINGS_KEY, json.dumps(clean), now_iso()))
+        db.conn.commit()
+        return clean
 
     @app.get("/api/report.md", response_class=PlainTextResponse)
     def report_md(_: str = Depends(user)) -> str:

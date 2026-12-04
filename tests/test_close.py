@@ -179,6 +179,75 @@ def test_card_balance_check_allows_two_day_lag(tmp_path):
     assert [m["date"] for m in rp.mismatches("2026-09-10", "2026-09-12")] == ["2026-09-12"]
 
 
+def _card(db, current):
+    acct = db.conn.execute("SELECT account_id FROM accounts ORDER BY account_id LIMIT 1").fetchone()[0]
+    db.conn.execute("UPDATE accounts SET current=? WHERE account_id=?", (current, acct))
+    return acct
+
+
+def test_card_anchor_ignores_charge_not_yet_synced(tmp_path):
+    # Dec 2026: Plaid's current already includes a 75 charge whose transaction
+    # hasn't synced. Every snapshot before it agrees on the other anchor.
+    from weyland.close import BalanceReplay
+    db = _db(tmp_path)
+    seed(db)
+    acct = _card(db, 575)                       # 500 owed per transactions + 75 unsynced
+    _tx(db, "c1", acct, "2026-11-10", 200, "GROCER", "FOOD_AND_DRINK", "")   # owed 300 -> 500
+    for d, v in [("2026-11-08", 300), ("2026-11-09", 300), ("2026-11-11", 500),
+                 ("2026-11-20", 500), ("2026-11-30", 500), ("2026-12-01", 500), ("2026-12-04", 575)]:
+        _snap(db, d, v, acct)
+    rp = BalanceReplay(db.conn, acct, credit=True)
+    assert rp.current == 500 and rp.reported_current == 575 and rp.anchor_offset == 75
+    assert rp.at("2026-11-30") == 500           # month end owed: not shifted by December's charge
+    assert [m["date"] for m in rp.mismatches("2026-11-01", "2026-12-04")] == ["2026-12-04"]
+
+
+def test_anchor_below_quorum_keeps_reported_current(tmp_path):
+    from weyland.close import BalanceReplay
+    db = _db(tmp_path)
+    seed(db)
+    acct = _card(db, 500)
+    _tx(db, "c1", acct, "2026-11-10", 200, "GROCER", "FOOD_AND_DRINK", "")
+    for d in ("2026-11-05", "2026-11-06", "2026-11-07", "2026-11-08"):
+        _snap(db, d, 900, acct)                 # four stray snapshots: below the quorum
+    _snap(db, "2026-11-20", 500, acct)
+    rp = BalanceReplay(db.conn, acct, credit=True)
+    assert rp.current == 500 and rp.anchor_offset == 0
+    assert len(rp.mismatches("2026-11-01", "2026-11-30")) == 4
+
+
+def test_missing_transaction_still_flagged_with_consensus_anchor(tmp_path):
+    # A real gap: owed jumped 400 on Nov 15 with no transaction anywhere. Whichever
+    # anchor wins, the snapshots on one side of the gap must be flagged.
+    from weyland.close import BalanceReplay
+    db = _db(tmp_path)
+    seed(db)
+    acct = _card(db, 900)
+    for d in ("2026-11-05", "2026-11-06", "2026-11-07", "2026-11-08", "2026-11-09"):
+        _snap(db, d, 500, acct)
+    for d in ("2026-11-20", "2026-11-21", "2026-11-22"):
+        _snap(db, d, 900, acct)
+    rp = BalanceReplay(db.conn, acct, credit=True)
+    assert rp.mismatches("2026-11-01", "2026-11-30")
+
+
+def test_balance_check_allows_partial_posting_within_lag(tmp_path):
+    # Dec 1 2026: the Dec 1 snapshot had the Nov 30 rent but not the Nov 30
+    # interest yet. No single day's balance matches; the subset with the interest
+    # left out does.
+    db = _db(tmp_path)
+    seed(db)
+    _snap(db, "2026-09-01", 24000 - 10)         # Aug 31: rent posted (-1800) but interest (+10) not yet
+    for d in ("2026-09-10", "2026-09-20", "2026-09-30"):
+        _snap(db, d, 24000)                     # later snapshots keep the anchor where Plaid put it
+    ms = {m["month"]: m for m in months(db.conn, cfg(), date(2026, 10, 24))}
+    assert ms["2026-08"]["month_end_balance"]["mismatches"] == []
+    assert ms["2026-09"]["month_end_balance"]["mismatches"] == []
+    _snap(db, "2026-09-02", 24000 - 10)         # interest dated d-2: outside the lag window, flagged
+    ms = {m["month"]: m for m in months(db.conn, cfg(), date(2026, 10, 24))}
+    assert [x["date"] for x in ms["2026-09"]["month_end_balance"]["mismatches"]] == ["2026-09-02"]
+
+
 def test_closed_balance_drift(tmp_path):
     db = _db(tmp_path)
     seed(db)
