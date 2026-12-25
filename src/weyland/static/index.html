@@ -10,7 +10,7 @@
 <meta name="apple-mobile-web-app-title" content="Weyland">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="manifest" href="/manifest.webmanifest">
-<link rel="icon" type="image/png" href="/icons/icon-192.png">
+<link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png">
 <link rel="apple-touch-icon" href="/icons/icon-180.png">
 <style>
 :root {
@@ -29,7 +29,9 @@ html, body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.
 .warn { color: var(--warn); } .muted { color: var(--muted); } .faint { color: var(--faint); }
 
 .top { display: flex; align-items: center; gap: 24px; margin-bottom: 18px; flex-wrap: wrap; }
-.brand { font-weight: 700; letter-spacing: .18em; color: var(--accent); font-size: 15px; }
+.brand { font-weight: 700; letter-spacing: .18em; color: var(--accent); font-size: 15px;
+         display: flex; align-items: center; gap: 10px; }
+.brand svg { width: 24px; height: 24px; flex: none; }
 .env { font-size: 11px; padding: 1px 7px; border: 1px solid var(--line); color: var(--muted); letter-spacing: .08em; }
 .env.sandbox { color: #9cc8ee; border-color: #2c3b48; }
 .tabs { display: flex; gap: 2px; flex-wrap: wrap; }
@@ -155,6 +157,7 @@ svg [data-tip] { touch-action: pan-y; }
   #cl-earmarks .row { flex-wrap: wrap; } #cl-earmarks .pill { white-space: normal; }
 
   .top { flex-wrap: nowrap; gap: 10px; margin-bottom: 12px; }
+  .brand { gap: 7px; letter-spacing: .1em; } .brand svg { width: 22px; height: 22px; }
   .tabs, .env.production, .sync .wide { display: none; }
   .sync { white-space: nowrap; }
   .tile .name { white-space: normal; overflow-wrap: anywhere; }
@@ -252,13 +255,15 @@ svg [data-tip] { touch-action: pan-y; }
 @media (max-width: 680px) and (prefers-reduced-transparency: reduce) {
   .dock, .more, .statusbar { background: var(--card-hi); -webkit-backdrop-filter: none; backdrop-filter: none; }
 }
+/* small phones with the demo/sandbox badge: the mark alone, or the header overflows */
+@media (max-width: 390px) { .brand:has(+ .env:not(.production)) { font-size: 0; gap: 0; } }
 @media (prefers-reduced-motion: reduce) { .dock .glider { transition: none; } }
 </style>
 </head>
 <body>
 <div class="wy">
   <div class="top">
-    <div class="brand">WEYLAND</div>
+    <div class="brand"><svg viewBox="2.32 2.82 94.54 94.54" aria-hidden="true"><polyline points="8,28 28,64 47,34 64,64 91,8" fill="none" stroke="currentColor" stroke-width="13" stroke-miterlimit="10"/><rect x="8" y="86" width="83" height="9" fill="var(--accent-dim)"/></svg>WEYLAND</div>
     <span class="env {{ENV}}">{{ENV}}</span>
     <div class="tabs">
       <button class="tab on" data-v="overview">Overview</button>

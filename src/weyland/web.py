@@ -29,7 +29,7 @@ from .sync import Syncer
 PRODUCTION_ITEM_GUARD = 8
 
 STATIC = Path(__file__).parent / "static"
-ICONS = ("icon-180.png", "icon-192.png", "icon-512.png")
+ICONS = ("favicon-32.png", "icon-180.png", "icon-192.png", "icon-512.png")
 
 LINK_KINDS = {
     # Banks and cards. Liabilities is optional so plain checking/savings still link.

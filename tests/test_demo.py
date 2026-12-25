@@ -97,7 +97,8 @@ def test_home_screen_assets(tmp_path):
     assert m.headers["content-type"].startswith("application/manifest+json")
     icons = {(i["src"], int(i["sizes"].split("x")[0])) for i in m.json()["icons"]}
     touch = re.search(r'rel="apple-touch-icon" href="([^"]+)"', c.get("/").text).group(1)
-    for src, size in icons | {(touch, 180)}:
+    fav = re.search(r'rel="icon"[^>]* href="([^"]+)"', c.get("/").text).group(1)
+    for src, size in icons | {(touch, 180), (fav, 32)}:
         r = c.get(src)
         assert r.status_code == 200 and r.content[:8] == b"\x89PNG\r\n\x1a\n", src
         assert int.from_bytes(r.content[16:20]) == int.from_bytes(r.content[20:24]) == size, src
