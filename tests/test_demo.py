@@ -87,3 +87,18 @@ def test_parallel_page_load_requests_all_succeed(tmp_path):
     with ThreadPoolExecutor(len(eps)) as ex:
         codes = list(ex.map(lambda ep: c.get(ep).status_code, eps))
     assert codes == [200] * len(eps)
+
+
+def test_home_screen_assets(tmp_path):
+    # Every icon the manifest and page point at must exist at its declared size.
+    import re
+    c = TestClient(demo.app(tmp_path))
+    m = c.get("/manifest.webmanifest")
+    assert m.headers["content-type"].startswith("application/manifest+json")
+    icons = {(i["src"], int(i["sizes"].split("x")[0])) for i in m.json()["icons"]}
+    touch = re.search(r'rel="apple-touch-icon" href="([^"]+)"', c.get("/").text).group(1)
+    for src, size in icons | {(touch, 180)}:
+        r = c.get(src)
+        assert r.status_code == 200 and r.content[:8] == b"\x89PNG\r\n\x1a\n", src
+        assert int.from_bytes(r.content[16:20]) == int.from_bytes(r.content[20:24]) == size, src
+    assert c.get("/icons/index.html").status_code == 404

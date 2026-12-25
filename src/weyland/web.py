@@ -15,7 +15,7 @@ import threading
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
 from . import report
 from .config import ConfigError, Settings, load_settings
@@ -27,6 +27,9 @@ from .sync import Syncer
 # Trial plan: 10 Items, ever. Stop new real links before the cap so a slot is
 # always left for re-linking an institution that breaks.
 PRODUCTION_ITEM_GUARD = 8
+
+STATIC = Path(__file__).parent / "static"
+ICONS = ("icon-180.png", "icon-192.png", "icon-512.png")
 
 LINK_KINDS = {
     # Banks and cards. Liabilities is optional so plain checking/savings still link.
@@ -129,9 +132,21 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
 
     @app.get("/", response_class=HTMLResponse)
     def index(login: str = Depends(user)) -> str:
-        page = (Path(__file__).parent / "static" / "index.html").read_text()
+        page = (STATIC / "index.html").read_text()
         return (page.replace("{{ENV}}", "demo" if demo else html.escape(settings.plaid_env))
                     .replace("{{USER}}", html.escape(login)))
+
+    # Home-screen app: name and icon only, so no login needed. No service worker on
+    # purpose: nothing financial gets cached on the phone.
+    @app.get("/manifest.webmanifest")
+    def manifest() -> FileResponse:
+        return FileResponse(STATIC / "manifest.webmanifest", media_type="application/manifest+json")
+
+    @app.get("/icons/{name}")
+    def icon(name: str) -> FileResponse:
+        if name not in ICONS:
+            raise HTTPException(404, "no such icon")
+        return FileResponse(STATIC / name, media_type="image/png")
 
     @app.get("/api/state")
     def state(_: str = Depends(user)) -> dict:
